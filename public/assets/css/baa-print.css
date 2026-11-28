@@ -5,5 +5,5 @@ h2{font-size:13px;margin-top:16px;margin-bottom:6px;border-bottom:1px solid #C4D
 .details{background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:8px;margin:16px 0}
 .signatures{margin-top:30px;display:flex;justify-content:space-between;gap:30px}
 .sig-block{flex:1;border-top:1px solid #cbd5e1;padding-top:8px}
-.sig{height:38px;margin-top:4px}
+.sig{height:46px;margin-top:6px}
 @media print{body{padding:20px}}
