@@ -35,6 +35,7 @@ const CONTENT_SECURITY_POLICY = [
   "base-uri 'self'",
   "object-src 'none'",
   "frame-ancestors 'self'",
+  "frame-src https://challenges.cloudflare.com",
   "form-action 'self'",
   "script-src 'self' https://static.cloudflareinsights.com https://challenges.cloudflare.com",
   "style-src 'self'",
