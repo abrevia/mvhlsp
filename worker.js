@@ -36,11 +36,11 @@ const CONTENT_SECURITY_POLICY = [
   "object-src 'none'",
   "frame-ancestors 'self'",
   "form-action 'self'",
-  "script-src 'self' https://static.cloudflareinsights.com",
+  "script-src 'self' https://static.cloudflareinsights.com https://challenges.cloudflare.com",
   "style-src 'self'",
   "font-src 'self'",
   "img-src 'self' data:",
-  "connect-src 'self' https://cloudflareinsights.com",
+  "connect-src 'self' https://cloudflareinsights.com https://challenges.cloudflare.com",
 ].join('; ');
 
 // Keep this list identical to the language pairs configured in Remoto.
@@ -100,21 +100,103 @@ function isAdmin(request, body, env) {
   return constantTimeEqual(provided, expected);
 }
 
-// Best-effort, per-colo rate limiting (defense in depth; not a durable quota).
-async function allowRequest(request, bucket, limit, windowSeconds) {
-  try {
-    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-    const cacheKey = new Request(`https://mvhlsp.site/__ratelimit/${bucket}/${encodeURIComponent(ip)}`);
-    const cached = await caches.default.match(cacheKey);
-    const used = cached ? parseInt(await cached.text(), 10) || 0 : 0;
-    if (used >= limit) return false;
-    await caches.default.put(cacheKey, new Response(String(used + 1), {
-      headers: { 'Cache-Control': `max-age=${windowSeconds}` },
-    }));
-    return true;
-  } catch (err) {
-    return true;
+// ------------------------------------------------- human verification (Turnstile)
+// A short-lived signed pass (cookie) avoids asking a clinician to solve a
+// challenge for every call: solve once, then dispatch for 15 minutes.
+const PASS_COOKIE = 'mv_dispatch_pass';
+const PASS_TTL_MS = 15 * 60 * 1000;
+
+function base64UrlEncode(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function hmacSha256(secret, message) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return base64UrlEncode(new Uint8Array(sig));
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return rest.join('=');
   }
+  return '';
+}
+
+async function validDispatchPass(request, env) {
+  const secret = (env.SESSION_SECRET || '').trim();
+  if (!secret) return false;
+  const pass = readCookie(request, PASS_COOKIE);
+  if (!pass) return false;
+  const [issuedAt, sig] = pass.split('.');
+  const ts = Number(issuedAt);
+  if (!ts || !sig) return false;
+  if (Date.now() - ts > PASS_TTL_MS || Date.now() - ts < -60000) return false;
+  const expected = await hmacSha256(secret, `pass:${ts}`);
+  return constantTimeEqual(sig, expected);
+}
+
+async function checkTurnstile(request, body, env) {
+  const secret = (env.TURNSTILE_SECRET || '').trim();
+  // Not configured: keep the site working (CSP-side protection only).
+  if (!secret) return { ok: true, cookie: null };
+
+  if (await validDispatchPass(request, env)) return { ok: true, cookie: null };
+
+  const token = (body && (body.turnstile_token || body['cf-turnstile-response'])) ||
+    request.headers.get('cf-turnstile-response') || '';
+  if (!token) return { ok: false, required: true };
+
+  try {
+    const form = new FormData();
+    form.append('secret', secret);
+    form.append('response', String(token).slice(0, 4096));
+    const ip = request.headers.get('cf-connecting-ip');
+    if (ip) form.append('remoteip', ip);
+    const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body: form,
+    });
+    const data = await resp.json();
+    if (!data || data.success !== true) return { ok: false, required: false };
+    const ts = Date.now();
+    const sig = await hmacSha256((env.SESSION_SECRET || 'mvhlsp-fallback').trim(), `pass:${ts}`);
+    const cookie = `${PASS_COOKIE}=${ts}.${sig}; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax`;
+    return { ok: true, cookie };
+  } catch (err) {
+    return { ok: false, required: false };
+  }
+}
+
+// Best-effort, per-colo rate limiting (defense in depth; not a durable quota).
+async function allowRequest(request, bucket, limit, windowSeconds, env) {
+  // Durable rate limiting (Workers Rate Limiting binding) when deployed;
+  // the Cache-API counter below stays as a per-colo fallback for older binds.
+  try {
+    const limiter = env && (bucket === 'dispatch' ? env.RL_DISPATCH : env.RL_API);
+    if (limiter && typeof limiter.limit === 'function') {
+      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+      const verdict = await limiter.limit({ key: `${bucket}:${ip}` });
+      if (verdict && typeof verdict.success === 'boolean') return verdict.success;
+    }
+  } catch (err) {
+    // fall through to the cache-based counter
+  }
+
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  const cacheKey = new Request(`https://rate.internal/${bucket}/${ip}`, { method: 'GET' });
+  const cached = await caches.default.match(cacheKey);
+  const used = cached ? Number(await cached.text()) || 0 : 0;
+  if (used >= limit) return false;
+  await caches.default.put(cacheKey, new Response(String(used + 1), {
+    headers: { 'Cache-Control': `max-age=${windowSeconds}` },
+  }));
+  return true;
 }
 
 async function handleRequest(request, env) {
@@ -248,13 +330,63 @@ async function handleRequest(request, env) {
     }
   }
 
+  // ------------------------------------------------- Remoto webhook ledger
+  // Stores signed Remoto events in KV (30-day TTL). Read access is admin-only.
+  if (path === '/api/remoto-webhook' && request.method === 'POST') {
+    const expected = (env.REMOTO_WEBHOOK_KEY || '').trim();
+    const provided = (request.headers.get('x-webhook-key') || '').trim();
+    if (!expected || !provided || !constantTimeEqual(provided, expected)) {
+      return json({ error: 'Unauthorized' }, 401, request);
+    }
+    if (!env.REMOTO_EVENTS) {
+      return json({ error: 'Event ledger is not configured on this deployment.' }, 503, request);
+    }
+    let rawBody = '';
+    try { rawBody = await request.text(); } catch (err) { rawBody = ''; }
+    if (!rawBody || rawBody.length > 200000) {
+      return json({ error: 'Invalid payload' }, 400, request);
+    }
+    const key = `evt:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await env.REMOTO_EVENTS.put(key, JSON.stringify({ received_at: new Date().toISOString(), payload: rawBody }), {
+        expirationTtl: 60 * 60 * 24 * 30,
+      });
+    } catch (err) {
+      return json({ error: 'Could not store event' }, 500, request);
+    }
+    return json({ ok: true, stored: key }, 200, request);
+  }
+
+  if (path === '/api/remoto-events' && request.method === 'GET') {
+    if (!isAdmin(request, {}, env)) {
+      return json({ error: 'Unauthorized' }, 401, request);
+    }
+    if (!env.REMOTO_EVENTS) {
+      return json({ error: 'Event ledger is not configured on this deployment.' }, 503, request);
+    }
+    try {
+      const listed = await env.REMOTO_EVENTS.list({ prefix: 'evt:', limit: 1000 });
+      const keys = listed.keys.map((k) => k.name).sort().reverse().slice(0, 100);
+      const events = [];
+      for (const key of keys) {
+        const value = await env.REMOTO_EVENTS.get(key);
+        if (value) {
+          try { events.push({ key, ...JSON.parse(value) }); } catch (err) { events.push({ key, raw: value }); }
+        }
+      }
+      return json({ count: events.length, events }, 200, request);
+    } catch (err) {
+      return json({ error: 'Could not read events' }, 500, request);
+    }
+  }
+
   // ------------------------------------------------------- admin verification
   if (path === '/api/admin/verify' && request.method === 'POST') {
     const expected = (env.ADMIN_KEY || '').trim();
     if (!expected) {
       return json({ success: false, error: 'Admin access is not configured on this deployment.' }, 503, request);
     }
-    if (!(await allowRequest(request, 'admin-verify', 5, 60))) {
+    if (!(await allowRequest(request, 'admin-verify', 5, 60, env))) {
       return json({ success: false, error: 'Too many attempts. Try again in a minute.' }, 429, request);
     }
 
@@ -282,8 +414,22 @@ async function handleRequest(request, env) {
     if (origin && !ALLOWED_ORIGINS.includes(origin)) {
       return json({ error: 'Origin not allowed', support: 'info@mvhlsp.site' }, 403, request);
     }
-    if (!(await allowRequest(request, 'dispatch', 12, 60))) {
+    if (!(await allowRequest(request, 'dispatch', 12, 60, env))) {
       return json({ error: 'Too many requests. Please wait a moment and try again.', support: 'info@mvhlsp.site' }, 429, request);
+    }
+
+    let body = {};
+    try { body = await request.json(); } catch (err) { body = {}; }
+
+    const human = await checkTurnstile(request, body, env);
+    if (!human.ok) {
+      return json({
+        error: human.required
+          ? 'Please complete the quick security check, then try again.'
+          : 'Security check failed. Please refresh and try again.',
+        code: human.required ? 'turnstile_required' : 'turnstile_failed',
+        support: 'info@mvhlsp.site',
+      }, 403, request);
     }
 
     const apiKey = env.REMOTO_API_KEY;
@@ -295,9 +441,6 @@ async function handleRequest(request, env) {
     }
 
     try {
-      let body = {};
-      try { body = await request.json(); } catch (err) { body = {}; }
-
       const callType = body.call_type === 'video' ? 'video' : 'audio';
       const clientName = (body.client_name || 'Clinic Station 1').toString().trim().slice(0, 80);
       const notes = (body.notes || 'On-demand dispatch from mvhlsp.site').toString().trim().slice(0, 2000);
@@ -346,7 +489,7 @@ async function handleRequest(request, env) {
         status: data.status,
         call_type: data.call_type,
         language_pair: `${languagePair.source}_${languagePair.target}`,
-      }, 200, request);
+      }, 200, request, human.cookie ? { 'Set-Cookie': human.cookie } : {});
     } catch (err) {
       console.error('dispatch failed:', err && err.message ? err.message : String(err));
       return json({ error: 'Dispatch temporarily unavailable. Support: info@mvhlsp.site', support: 'info@mvhlsp.site' }, 500, request);

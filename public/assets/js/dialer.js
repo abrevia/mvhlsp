@@ -324,12 +324,20 @@
                         notes: `Department: ${department} • Dispatched from MVHLSP Clinical Dashboard`,
                         external_reference: `MV-${Date.now()}`,
                         language_pair: pairCode,
-                        test_call: useAdminTestMinutes
+                        test_call: useAdminTestMinutes,
+                        turnstile_token: (window.mvHuman && window.mvHuman.token && window.mvHuman.token()) || ''
                     })
                 });
 
                 const data = await response.json();
                 if (!response.ok || !data.join_url) {
+                    if (response.status === 403 && (data.code === 'turnstile_required' || data.code === 'turnstile_failed')) {
+                        if (window.mvHuman) { window.mvHuman.ensure(); }
+                        alertBox.classList.remove('bg-cyan-50', 'text-cyan-800', 'border', 'border-cyan-200');
+                        alertBox.classList.add('bg-amber-50', 'text-amber-800', 'border', 'border-amber-200');
+                        alertBox.textContent = 'Complete the quick security check below, then press Connect again.';
+                        return;
+                    }
                     throw new Error(data.error || 'Switchboard did not issue a secure encounter token.');
                 }
 

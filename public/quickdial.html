@@ -298,6 +298,12 @@
                             <span>Connect a Medical Interpreter Now</span>
                         </button>
 
+
+                        <!-- Human verification (Turnstile) - revealed only when the switchboard asks for it -->
+                        <div id="turnstile-wrap" class="hidden mt-1">
+                            <div id="cf-turnstile-container" data-sitekey="0x4AAAAAAGcClnH8GhTyopVe"></div>
+                            <p class="mt-1 text-[11px] font-semibold text-slate-500 text-center">Quick security check - one time, then calls go straight through for 15 minutes.</p>
+                        </div>
                         <!-- Live Status Banner & Feedback -->
                         <div id="dashboard-dispatch-alert" class="hidden text-center text-xs font-bold py-2.5 px-4 rounded-xl" aria-live="polite"></div>
 
@@ -671,5 +677,6 @@
 
 <script src="/assets/js/coverage.js"></script>
 <script src="/assets/js/network-live.js"></script>
+<script src="/assets/js/turnstile-dispatch.js"></script>
 </body>
 </html>
