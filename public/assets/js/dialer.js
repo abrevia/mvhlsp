@@ -159,7 +159,7 @@
                         count = data.data[0].interpreters_total;
                     }
                     if (statusText) {
-                        statusText.textContent = 'OPI & VRI Standby';
+                        statusText.textContent = 'OPI & VRI';
                     }
                 }
             } catch (e) {
